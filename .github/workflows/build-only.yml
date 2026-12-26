@@ -1,0 +1,109 @@
+name: Build candidate
+"on":
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: Reviewed base image reference including @sha256 digest
+        required: true
+        type: string
+permissions: {}
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.repository.private == true && github.repository != 'wtf403/coolify'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout reviewed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build private local OCI candidate
+        shell: bash
+        env:
+          BASE_IMAGE: ${{ inputs.base_image }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          [[ "$BASE_IMAGE" =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$ ]]
+          test -f Dockerfile
+          # This minimal starter has exactly one external FROM. Review this check
+          # before adapting to a multi-stage Dockerfile.
+          python3 - <<'PY'
+          import pathlib, re
+          text = pathlib.Path("Dockerfile").read_text()
+          lines = [x.strip() for x in text.splitlines() if re.match(r"^\s*FROM\s", x, re.I)]
+          if lines != ["FROM ${BASE_IMAGE}"]:
+              raise SystemExit("Starter requires exactly one digest-pinned BASE_IMAGE; adapt and review the build guard for multi-stage projects")
+          PY
+          # The only removable local tree is this job's fresh owner-only directory.
+          umask 077
+          temp_parent="${TMPDIR:-/tmp}"
+          [[ "$temp_parent" = /* && -d "$temp_parent" ]]
+          temp_parent="$(cd -- "$temp_parent" && pwd -P)"
+          case "$temp_parent" in /root|/root/*) echo "Build temp must not be under /root" >&2; exit 2;; esac
+          work="$(mktemp -d "$temp_parent/coolify-build.XXXXXXXXXX")"
+          builder=""
+          builder_owned=0
+          cleanup() {
+            rc=$?
+            trap - EXIT HUP INT TERM
+            # Only an instance created in this isolated Buildx configuration may be removed.
+            if (( builder_owned )); then
+              if ! docker buildx rm "$builder" >/dev/null 2>&1; then
+                echo "Own Buildx instance cleanup failed; inspect the named build separately." >&2
+                (( rc != 0 )) || rc=1
+              fi
+            fi
+            if ! rm -rf -- "$work"; then
+              echo "Own build staging cleanup failed." >&2
+              (( rc != 0 )) || rc=1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          # Random builder identity, independent of repo/run or other concurrent jobs.
+          # Private config prevents touching any shared/default Buildx instance.
+          builder="candidate-$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
+          export BUILDX_CONFIG="$work/buildx"
+          mkdir -m 700 "$BUILDX_CONFIG"
+          # Do not use --use, shared builder configuration or a global prune.
+          if docker buildx create --name "$builder" --driver docker-container; then
+            builder_owned=1
+          else
+            # If a failed create left its own instance in the newly isolated config,
+            # remove that exact instance only. Never remove an unproven shared builder.
+            if docker buildx inspect "$builder" >/dev/null 2>&1; then builder_owned=1; fi
+            exit 1
+          fi
+          docker buildx build --builder "$builder" --platform linux/amd64 \
+            --build-arg "BASE_IMAGE=$BASE_IMAGE" --file Dockerfile \
+            --label "org.opencontainers.image.revision=$EXPECTED_SHA" \
+            --output "type=oci,dest=$work/image.tar" --metadata-file "$work/metadata.json" .
+          export BUILD_WORK="$work"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re
+          p = pathlib.Path(os.environ["BUILD_WORK"])
+          digest = json.loads((p / "metadata.json").read_text()).get("containerimage.digest")
+          if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              raise SystemExit("No valid OCI digest")
+          h = hashlib.sha256()
+          with (p / "image.tar").open("rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  h.update(chunk)
+          receipt = {"state":"built-local-only","repository":os.environ["GITHUB_REPOSITORY"],
+                     "commit":os.environ["EXPECTED_SHA"],"base":os.environ["BASE_IMAGE"],
+                     "ociDigest":digest,"archiveSha256":h.hexdigest(),
+                     "registryPublished":False,"deployTriggered":False}
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("Unretained local build — not a deployable artifact\n\n```json\n")
+              f.write(json.dumps(receipt, sort_keys=True, indent=2) + "\n```\n")
+          PY
