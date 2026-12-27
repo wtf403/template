@@ -254,24 +254,31 @@ class Repository:
             raise ScaffoldError("Git HEAD or branch changed; generate and review a new plan")
 
 
-def validate_names(runtime: list[str], private: list[str]) -> tuple[list[str], list[str]]:
+CI_RESERVED = frozenset(("COOLIFY_URL", "COOLIFY_APP_UUID", "COOLIFY_API_TOKEN",
+                         "COOLIFY_DEPLOY_ENABLED", "COOLIFY_EXPECTED_IMAGE",
+                         "COOLIFY_ROLLBACK_IMAGE", "COOLIFY_RECOVERY_RECEIPT"))
+
+
+def validate_names(runtime: list[str], private: list[str], *, app_names: set[str] | None = None) -> tuple[list[str], list[str]]:
     values = runtime + private
     if len(values) > 64 or len(values) != len(set(values)):
         raise ScaffoldError("Runtime names must be distinct (at most 64 total)")
     for value in values:
         if (
             not ENV_RE.fullmatch(value)
-            or value.startswith(("COOLIFY_", "GITHUB_", "RUNNER_", "ACTIONS_"))
+            or value.startswith(("GITHUB_", "RUNNER_", "ACTIONS_"))
+            or value in CI_RESERVED
+            or (value.startswith("COOLIFY_") and value not in (app_names or set()))
             or value in ("BASE_IMAGE", "EXPECTED_SHA", "REGISTRY_IMAGE", "API_TOKEN")
         ):
             raise ScaffoldError("Supply only valid app environment names, not values or reserved CI names")
     return sorted(runtime), sorted(private)
 
 
-def candidates(expected: str, runtime: list[str], private: list[str]) -> dict[str, Candidate]:
-    runtime, private = validate_names(runtime, private)
+def candidates(expected: str, runtime: list[str], private: list[str], *, app_names: set[str] | None = None) -> dict[str, Candidate]:
+    runtime, private = validate_names(runtime, private, app_names=app_names)
     result = {}
-    for target, data in TEMPLATES.items():
+    for target, data in (TEMPLATES.items() if app_names is None else ()):
         if sha(data) != TEMPLATE_SHA256[target]:
             raise ScaffoldError("Embedded template bytes changed; review the source")
         result[target] = Candidate(data)
@@ -347,12 +354,21 @@ def inspect(repo: Repository, path: str, desired: Candidate,
         os.close(current)
 
 
+def plan_profile(desired: dict[str, Candidate]) -> str:
+    return "existing-app-env-v1" if set(desired) == {"deploy/coolify.env.example"} else PROFILE
+
+
 def make_plan(repo: Repository, desired: dict[str, Candidate]) -> Plan:
     repo.recheck()
     dirs: dict[str, tuple[int, ...] | None] = {}
     entries = [inspect(repo, path, desired[path], dirs) for path in sorted(desired)]
     other_workflows: tuple[str, ...] = ()
-    if dirs.get(".github/workflows") is not None:
+    if plan_profile(desired) == "existing-app-env-v1":
+        # Names only; preserve every existing workflow.
+        other_workflows = tuple(sorted(name.removeprefix(".github/workflows/") for name in
+            repo.git("ls-files", "--", ".github/workflows/").splitlines()
+            if name.endswith((".yml", ".yaml"))))
+    elif dirs.get(".github/workflows") is not None:
         workflow_fd, _ = parent_fd(repo, ".github/workflows/build-only.yml", dirs)
         try:
             other_workflows = tuple(sorted(
@@ -363,7 +379,7 @@ def make_plan(repo: Repository, desired: dict[str, Candidate]) -> Plan:
             os.close(workflow_fd)
     repo.recheck()
     bound = {
-        "profile": PROFILE,
+        "profile": plan_profile(desired),
         "repository": repo.expected,
         "root": str(repo.path),
         "root_identity": repo.root,
@@ -541,7 +557,7 @@ def apply_plan(repo: Repository, desired: dict[str, Candidate], plan: Plan, expe
 
 def print_plan(repo: Repository, desired: dict[str, Candidate], plan: Plan) -> None:
     print(f"Repository: {repo.expected}\nTarget: {repo.path}\nHEAD: {repo.head}\nBranch: {repo.branch}")
-    print(f"Profile: {PROFILE} (stock example, source only; no publication or deployment)")
+    print(f"Profile: {plan_profile(desired)} (source only; no publication or deployment)")
     for entry in plan.entries:
         print(f"\n{entry.state.upper()} {entry.path}: {entry.detail}")
         if entry.state == "create":
@@ -592,11 +608,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.operation == "plan" and (args.expect_plan or args.confirm_owned):
             raise ScaffoldError("Apply-only options are not accepted by plan")
         with Repository(args.repo, args.repo_id) as repo:
-            if dockerfiles(repo):
-                raise ScaffoldError("Existing Docker/Compose wiring: preserve it and adapt the Actions/Coolify setup separately")
-            desired = candidates(repo.expected, args.runtime_env, args.runtime_secret)
+            existing = dockerfiles(repo)
+            app_names = existing_app_names(repo) if existing else None
+            desired = candidates(repo.expected, args.runtime_env, args.runtime_secret, app_names=app_names)
             plan = make_plan(repo, desired)
             if args.operation == "plan":
+                if app_names is not None:
+                    print_app_contract(app_names)
                 print_plan(repo, desired, plan)
                 return 2 if plan.has_conflicts else 0
             count = apply_plan(repo, desired, plan, args.expect_plan)
@@ -685,6 +703,35 @@ def dockerfiles(repo: Repository) -> list[str]:
     return sorted(detected)
 
 
+def existing_app_names(repo: Repository) -> set[str]:
+    """Extract *names only* from bounded tracked Compose source at exact HEAD.
+
+    A declaration is not a semantic configuration audit. Never read env files,
+    runtime state, credentials or untracked file contents.
+    """
+    discovered: set[str] = set()
+    paths = repo.git("ls-tree", "-r", "--name-only", repo.head).splitlines()
+    compose = [p for p in paths if re.fullmatch(
+        r"(?:[A-Za-z0-9_.-]+/)*(?:docker-)?compose[A-Za-z0-9_.-]*\.ya?ml(?:\.example)?", p, re.I)]
+    if len(compose) > 32:
+        raise ScaffoldError("Too many Compose files; review application contract manually")
+    for path in compose:
+        ref = repo.head + ":" + path
+        if repo.git("cat-file", "-t", ref) != "blob" or int(repo.git("cat-file", "-s", ref)) > 256 * 1024:
+            raise ScaffoldError("Unsafe or oversized tracked Compose input")
+        text = repo.git("show", ref)
+        discovered.update(re.findall(r"\$\{([A-Z][A-Z0-9_]{0,127})(?=[:?+}\-])", text))
+        discovered.update(re.findall(r"(?m)^\s+([A-Z][A-Z0-9_]{0,127})\s*:", text))
+    return {value for value in discovered if value not in CI_RESERVED
+            and not value.startswith(("GITHUB_", "RUNNER_", "ACTIONS_"))}
+
+
+def print_app_contract(app_names: set[str]) -> None:
+    print("Tracked Compose variable/key names (including examples; not a semantic audit):")
+    for name in sorted(app_names):
+        print("  " + name)
+    print("Supply runtime and secret names only; classify these independently. CI control names remain reserved.")
+
 def github_check() -> None:
     if not shutil.which("gh"):
         print("GitHub CLI is not installed. Install it separately before release setup.")
@@ -759,12 +806,12 @@ def host_step() -> None:
           "secret name COOLIFY_API_TOKEN (set separately); keep COOLIFY_DEPLOY_ENABLED "
           "absent/false until release review.")
 
-def names_step() -> tuple[list[str], list[str]]:
+def names_step(app_names: set[str] | None = None) -> tuple[list[str], list[str]]:
     while True:
         runtime = prompt("Runtime variable names, space-separated (optional)").split()
         private = prompt("Runtime secret NAMES, never values (optional)").split()
         try:
-            return validate_names(runtime, private)
+            return validate_names(runtime, private, app_names=app_names)
         except ScaffoldError:
             print("Invalid or duplicate names; supply uppercase names only, no values.")
 
@@ -772,12 +819,12 @@ def names_step() -> tuple[list[str], list[str]]:
 def adaptation_guidance(repo: Repository, existing: list[str]) -> None:
     """Offer a source review checklist, without inventing deployment wiring."""
     print("Existing Docker/Compose wiring requires an application-specific setup.")
-    print("No stock example Dockerfile or workflow will be generated or applied.")
+    print("No stock Dockerfile or workflow will be generated or applied. Only a names-only environment example may be created after explicit plan approval.")
     print("Next: review the existing build context, pinned base/dependencies, "
           "application command, actual health check, and existing workflows.")
     print("Use a separately reviewed GitHub Actions workflow to publish an "
           "immutable image; Coolify must pull it, not rebuild the source.")
-    print("Host and release configuration remain unverified. Nothing was changed.")
+    print("In Coolify: select actual server/resource, configure immutable image, app domain, health and variable values manually; disable auto-deploy. In GitHub: review protected environment variable/secret names and exact image workflow. No host action is taken here.")
 
 
 def wizard_main() -> int:
@@ -799,17 +846,19 @@ def wizard_main() -> int:
                 print("No standard Git-visible Docker/Compose file or root/first-level Dockerfile found.")
             if not existing:
                 print("The proposed Dockerfile is a stock example, not your application.")
-            print("GitHub Actions only: manual private-main candidate build and inert deploy example; no registry publish.")
+            print("GitHub Actions only: preserve app-specific workflow; no registry publish or deployment by this wizard." if existing else "GitHub Actions only: manual private-main candidate build and inert deploy example; no registry publish.")
             print("\n3/5  GitHub CLI")
             github_check()
             print("\n4/5  Deployment host and runtime names")
             host_step()
-            runtime, private = names_step()
+            app_names = existing_app_names(repo) if existing else None
+            if app_names is not None:
+                print_app_contract(app_names)
+            runtime, private = names_step(app_names)
             print("\n5/5  Review plan")
             if existing:
                 adaptation_guidance(repo, existing)
-                return 0
-            desired = candidates(repo.expected, runtime, private)
+            desired = candidates(repo.expected, runtime, private, app_names=app_names)
             plan = make_plan(repo, desired)
             print_plan(repo, desired, plan)
             if plan.has_conflicts:
@@ -823,13 +872,13 @@ def wizard_main() -> int:
                 flags.extend(("--expect-plan", plan.digest, "--confirm-owned"))
                 print("Only after review, apply here or rerun the same launcher/source revision with:")
                 print("  " + shlex.join(flags))
-                if yes("Create these exact starter files now (local source only)?"):
+                if yes("Create reviewed source files now (local source only)?"):
                     if not yes("Do you own or have authorization to edit this repository?"):
                         print("Apply cancelled. No target changes made.")
                         return 0
                     digest = prompt("Paste the reviewed Plan SHA256")
-                    if dockerfiles(repo):
-                        raise ScaffoldError("Docker/Compose wiring appeared; rerun setup and review")
+                    if bool(dockerfiles(repo)) != bool(existing):
+                        raise ScaffoldError("Docker/Compose wiring changed; rerun setup and review")
                     count = apply_plan(repo, desired, plan, digest)
                     print(f"Source setup complete: created {count} file(s); all {len(desired)} verified.")
                     print("No Git settings, credentials, builds, registry publication or deployment changed.")
