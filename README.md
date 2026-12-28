@@ -19,21 +19,49 @@ Requires Bash, Python 3.10+ and Git. Inspect the script first or replace
 3. Review the protected GitHub environment secret **names only**. The wizard does not ask for or print deployment destination, token, or approval values. Enter runtime environment/secret names only.
 4. Review the full diff and SHA, confirm ownership, and apply locally or cancel.
    For an existing app, a names-only `deploy/coolify.env.example` and optional
-   inactive deployment example can be created. Existing app-declared `COOLIFY_*` names are allowed; CI control
+   inactive Git source-build deployment example can be created. Existing app-declared `COOLIFY_*` names are allowed; CI control
    names such as `COOLIFY_API_TOKEN` remain reserved. No files are overwritten.
 
 ## Generated files (new starter only)
 
 - `Dockerfile`, `.dockerignore`
 - `.github/workflows/build-only.yml` (manual private-main OCI candidate)
-- `deploy/coolify/deploy-only.yml.example` (inactive)
+- `deploy/coolify/deploy-source.yml.example` (inactive, recommended for Git source builds)
+- `deploy/coolify/deploy-only.yml.example` (inactive, legacy immutable-image path)
 - `deploy/coolify.env.example` (runtime names, no values)
 
 ## Connect after setup
 
-In Coolify, choose the authorized server and reviewed Docker Image or Compose
-resource, configure app domain/DNS, health check, runtime values and immutable
-registry image. Disable automatic deploy and source builds.
+Use one real application source on GitHub `main`; do not rebuild the
+same image in GitHub Actions when Coolify builds from Git.
+
+1. In Coolify, choose the actual authorized deployment server and create a
+   Git-backed **Application** using the exact existing repository and `main`.
+   Use the Dockerfile build strategy for an existing single image, or Docker
+   Compose build strategy for a real multi-service source definition. Set the
+   reviewed base directory, Dockerfile/Compose location, internal listening
+   port, real health check, runtime variables, and persistent storage. Connect
+   private repositories using an authorized Git App or repository deploy key.
+2. Establish the real application's HTTPS domain and rollback/recovery plan.
+   Keep a single owner of the public HTTP/HTTPS listeners. With Coolify's
+   managed proxy, configure the domain and port in the resource; where an
+   existing external Nginx owns those listeners, keep it and explicitly wire
+   the qualified internal upstream and certificate in that proxy. Do not start
+   a competing proxy, replace the native admin domain, or expose an auth-free
+   service port. Follow [Coolify's deployment methods](https://coolify.io/docs/applications/choose-deployment-method)
+   and [custom proxy guidance](https://coolify.io/docs/core/networking/proxy/custom/overview).
+3. Review the exact source, configure Coolify to build that reviewed commit
+   from `main`, and disable duplicate native automatic deployment if Actions
+   is the approved trigger. GitHub Actions performs checks and requests a
+   deployment of that resource. It does not publish the image or create a
+   resource. Coolify builds it on the selected deployment server.
+4. Inspect the completed Coolify deployment, its actual source revision, health,
+   authenticated browser and MCP behavior, and recovery readiness. A queued
+   request, test artifact, or stock starter screen is not a successful release.
+
+Use an existing Docker Image application only when an approved release
+process explicitly supplies a reviewed immutable registry image (legacy
+contract below).
 
 ## Development of ChatGPT plugins
 
@@ -73,7 +101,43 @@ The setup script does not register Local endpoints, issue OAuth clients, start
 apps or create runtime secrets. Establish each app's legitimate data and
 authorization contract before enabling its development endpoint.
 
-## Protected deployment contract (inactive by default)
+## Protected Git source deployment contract (inactive by default)
+
+For an existing Docker/Compose application, use
+`--include-source-deploy-example` on the reviewed plan and apply to generate
+only the inactive `deploy/coolify/deploy-source.yml.example` alongside the
+names-only runtime example. Review it before deliberately installing it in
+`.github/workflows/`; do not overwrite existing workflows. A conflict is a
+stop, not an overwrite. The setup wizard recommends this option. It never
+creates a resource, enables a deployment, or produces a production image.
+
+Use the GitHub Environment named `coolify`, with required owner review,
+main-only deployment branch rules and no bypass. Set these Environment Secrets
+in GitHub, never in source or setup:
+
+| Secret | Purpose |
+| --- | --- |
+| `COOLIFY_URL`, `COOLIFY_HOSTNAME` | Exact HTTPS dashboard origin and independently verified hostname |
+| `COOLIFY_APP_UUID` | The single reviewed Git-backed Application |
+| `COOLIFY_API_TOKEN` | Minimum authorized selected-application inspection and deploy permissions supported by the installed API |
+| `COOLIFY_RECOVERY_RECEIPT` | Approved recovery plan reference |
+| `COOLIFY_DEPLOY_ENABLED` | Absent/false until the reviewed owner-approved release is ready |
+
+There is no registry publish, image reference, or registry credential in
+this workflow. For the exact-reviewed-commit contract, pin that `main`
+commit in the selected Coolify Application before manual dispatch; the
+[deploy API](https://coolify.io/docs/api/endpoints/deployments/deploy-by-tag-or-uuid)
+queues the app's configured source, not a commit passed by the request.
+A moving `HEAD` is not proof of the reviewed revision. The workflow refuses
+unknown source metadata, a different repository, branch or commit, a non-Git
+resource, missing health qualification, or a mismatched destination. It
+queues exactly one deployment, without altering app fields or printing
+secrets/responses. It does not report success for a queued response. Verify
+actual deployment revision, real service health and the rollback/recovery
+path in the Coolify dashboard. Keep the example inactive unless the installed
+API exposes the checked metadata and the exact permission scope.
+
+## Legacy protected immutable-image deployment contract (inactive by default)
 
 The deployment example is not an Actions workflow until separately reviewed
 and intentionally copied into `.github/workflows/`. For existing applications,

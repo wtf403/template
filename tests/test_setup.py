@@ -1,6 +1,7 @@
 """Offline scaffold and fail-closed secret-bound deployment contract checks."""
 import ast
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -62,6 +63,74 @@ class SourceContract(unittest.TestCase):
                         ns["deploy"]()
 
 
+class GitSourceContract(unittest.TestCase):
+    def test_source_contract_is_request_only_and_legacy_unchanged(self):
+        workflow = TEMPLATES["deploy/coolify/deploy-source.yml.example"].decode()
+        self.assertNotIn("vars.", workflow)
+        self.assertNotIn("docker build", workflow)
+        self.assertNotIn("docker push", workflow)
+        self.assertNotIn("COOLIFY_EXPECTED_IMAGE", workflow)
+        self.assertIn("environment: coolify", workflow)
+        self.assertIn("inputs.reviewed_commit == github.sha", workflow)
+        self.assertIn("github.actor == github.repository_owner", workflow)
+        self.assertEqual(set(re.findall(r"secrets\.([A-Z_]+)", workflow)),
+                         {"COOLIFY_DEPLOY_ENABLED", "COOLIFY_URL", "COOLIFY_HOSTNAME",
+                          "COOLIFY_APP_UUID", "COOLIFY_API_TOKEN", "COOLIFY_RECOVERY_RECEIPT"})
+        source = textwrap.dedent(workflow.split("python3 - <<'PY'\n", 1)[1].rsplit("\n          PY", 1)[0])
+        ns = {"__name__": "source_only_test"}
+        exec(compile(source, "<inactive-source-fixture>", "exec"), ns)
+        sha = "a" * 40
+        base = {"DEPLOY_ENABLED": "true", "API_TOKEN": "fictional",
+                "APP_UUID": "synthetic-app", "COOLIFY_URL": "https://approved.invalid",
+                "EXPECTED_HOSTNAME": "approved.invalid", "EXPECTED_REPO": "fictional/app",
+                "EXPECTED_SHA": sha, "RECOVERY_RECEIPT": "reviewed-stateless"}
+        app = {"uuid": "synthetic-app", "build_pack": "dockerfile",
+               "git_repository": "git@github.com:fictional/app.git", "git_branch": "main",
+               "git_commit_sha": sha, "health_check_enabled": True,
+               "settings": {"is_auto_deploy_enabled": False}}
+        class Response:
+            status = 200
+            def __init__(self, result): self.result = result
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, *args): return json.dumps(self.result).encode()
+        class MockOpener:
+            def __init__(self, metadata):
+                self.app, self.calls = metadata, []
+            def open(self, req, timeout):
+                self.calls.append((req.get_method(), req.full_url, req.data))
+                if req.get_method() == "GET":
+                    return Response(self.app)
+                return Response({"deployments":[{"resource_uuid":"synthetic-app","deployment_uuid":"fictional-release"}]})
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**base, "GITHUB_STEP_SUMMARY": str(Path(tmp)/"receipt")}
+            for bad in ({"git_repository":"https://github.com/other/app.git"},
+                        {"git_commit_sha":"HEAD"},
+                        {"git_branch":"development"},
+                        {"build_pack":"dockerimage"},
+                        {"health_check_enabled":False},
+                        {"settings":{"is_auto_deploy_enabled":True}}):
+                with self.subTest(refused=list(bad)), patch.dict(os.environ,env,clear=True):
+                    opener = MockOpener({**app, **bad})
+                    with patch("urllib.request.build_opener", return_value=opener):
+                        with self.assertRaises(SystemExit):
+                            ns["deploy"]()
+                    self.assertEqual([row[0] for row in opener.calls], ["GET"])
+            for build_pack in ("dockerfile", "dockercompose"):
+                with self.subTest(build_pack=build_pack), patch.dict(os.environ,env,clear=True):
+                    opener = MockOpener({**app, "build_pack":build_pack})
+                    with patch("urllib.request.build_opener", return_value=opener):
+                        ns["deploy"]()
+                    self.assertEqual([row[0] for row in opener.calls], ["GET","POST"])
+                    self.assertEqual(json.loads(opener.calls[1][2]), {"uuid":"synthetic-app","force":False,"cancel_previous":"none"})
+                    self.assertNotIn("synthetic-app", Path(env["GITHUB_STEP_SUMMARY"]).read_text())
+        with patch("urllib.request.build_opener", side_effect=AssertionError("network forbidden")):
+            for fixture in ({}, {**base, "COOLIFY_URL":"https://wrong.invalid"}):
+                with patch.dict(os.environ, fixture, clear=True):
+                    with self.assertRaises(SystemExit):
+                        ns["deploy"]()
+
+
 class SetupDryRun(unittest.TestCase):
     def test_existing_app_opt_in_idempotency_and_no_overwrite(self):
         with tempfile.TemporaryDirectory(prefix="template-fixture.", dir="/tmp") as directory:
@@ -102,6 +171,26 @@ class SetupDryRun(unittest.TestCase):
             conflict = run("plan", "--include-deploy-example")
             self.assertNotEqual(conflict.returncode, 0)
             self.assertEqual(example.read_text(), "existing synthetic customization\n")
+            source_plan = run("plan", "--include-source-deploy-example")
+            self.assertEqual(source_plan.returncode, 0, source_plan.stderr)
+            source_digest = re.search(r"Plan SHA256: ([a-f0-9]{64})", source_plan.stdout).group(1)
+            result = run("apply", "--include-source-deploy-example", "--expect-plan", source_digest, "--confirm-owned")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            source_example = repo/"deploy/coolify/deploy-source.yml.example"
+            self.assertEqual(source_example.read_bytes(), TEMPLATES["deploy/coolify/deploy-source.yml.example"])
+            source_again = run("plan", "--include-source-deploy-example")
+            self.assertEqual(source_again.returncode, 0, source_again.stderr)
+            source_digest = re.search(r"Plan SHA256: ([a-f0-9]{64})", source_again.stdout).group(1)
+            repeated = run("apply", "--include-source-deploy-example", "--expect-plan", source_digest, "--confirm-owned")
+            self.assertEqual(repeated.returncode, 0, repeated.stderr)
+            self.assertIn("created 0 file(s)", repeated.stdout)
+            source_example.write_text("existing synthetic source customization\n")
+            conflict = run("plan", "--include-source-deploy-example")
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertEqual(source_example.read_text(), "existing synthetic source customization\n")
+            self.assertEqual(example.read_text(), "existing synthetic customization\n")
+            self.assertFalse((repo/".github").exists())
+            self.assertEqual(docker.read_text(), "# Existing synthetic recipe\n")
 
 
 if __name__ == "__main__":
