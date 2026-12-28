@@ -35,6 +35,44 @@ In Coolify, choose the authorized server and reviewed Docker Image or Compose
 resource, configure app domain/DNS, health check, runtime values and immutable
 registry image. Disable automatic deploy and source builds.
 
+## Development of ChatGPT plugins
+
+Use one repository on `main`, with the real Node.js MCP server and React UI
+source in the same application tree. Keep the marketplace package thin:
+manifest, actual MCP connection, icons, and any required skills. Do not fork a
+separate application to produce a development preview.
+
+- Production: the reviewed built application at the canonical HTTPS host.
+- Local: the same application and access scope, running in the foreground from
+  `npm run dev` on the development machine, with its own HTTPS endpoint and
+  correctly scoped OAuth registration. It is not a second production deploy.
+- Run the actual app, never a disconnected template or simulated data. When
+  the foreground invocation stops, the Local endpoint must stop serving
+  application content and must not present an OAuth or placeholder page.
+- Keep owner access, real data permissions, and the MCP resource/tool
+  registration intact. Never transfer production OAuth tokens to Local;
+  authenticate each connection against its configured audience. Store
+  development runtime secrets outside Git and never in a package or build log.
+
+OpenAI's [connect and test flow](https://developers.openai.com/plugins/deploy/connect-chatgpt)
+is the development acceptance path:
+
+1. Run the real MCP server and React build from the working source; inspect
+   the exact Local MCP endpoint with MCP Inspector.
+2. In ChatGPT Plugins, add a separate custom MCP connection for the Local HTTPS
+   `/mcp` endpoint and complete its supported authorization.
+3. Test actual tools and app UI in ChatGPT, in addition to the browser preview.
+   Refresh the Local connection after resource or tool metadata changes.
+4. Verify stop/start and source-change behavior; a stopped runtime must be
+   unavailable, and a UI change must come from the same real source.
+5. Review and build the production artifact from `main`; only then package or
+   update the production marketplace entry. Both connections may use the same
+   marketplace. A separate marketplace or application branch is not required.
+
+The setup script does not register Local endpoints, issue OAuth clients, start
+apps or create runtime secrets. Establish each app's legitimate data and
+authorization contract before enabling its development endpoint.
+
 ## Protected deployment contract (inactive by default)
 
 The deployment example is not an Actions workflow until separately reviewed
