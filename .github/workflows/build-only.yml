@@ -9,7 +9,7 @@ name: Build candidate
 permissions: {}
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.repository.private == true && github.repository != 'wtf403/coolify'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.repository.private == true && github.repository != 'wtf403/template' && github.repository_id != '1510697349'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

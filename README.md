@@ -3,7 +3,7 @@
 Run in your application repository:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wtf403/coolify/main/setup.sh | bash
+curl -fsSL https://raw.githubusercontent.com/wtf403/template/main/setup.sh | bash
 ```
 
 Requires Bash, Python 3.10+ and Git. Inspect the script first or replace
@@ -16,11 +16,10 @@ Requires Bash, Python 3.10+ and Git. Inspect the script first or replace
 2. Review Docker/CI files. Existing Dockerfiles/Compose and workflows are
    preserved. The wizard lists declared environment names from tracked Compose
    source (including examples); it never reads environment files or values.
-3. Choose a Coolify dashboard, server label, and app domain for an unverified
-   session preview. Enter runtime environment/secret **names only**.
+3. Review the protected GitHub environment secret **names only**. The wizard does not ask for or print deployment destination, token, or approval values. Enter runtime environment/secret names only.
 4. Review the full diff and SHA, confirm ownership, and apply locally or cancel.
-   For an existing app, only a names-only `deploy/coolify.env.example` can be
-   created. Existing app-declared `COOLIFY_*` names are allowed; CI control
+   For an existing app, a names-only `deploy/coolify.env.example` and optional
+   inactive deployment example can be created. Existing app-declared `COOLIFY_*` names are allowed; CI control
    names such as `COOLIFY_API_TOKEN` remain reserved. No files are overwritten.
 
 ## Generated files (new starter only)
@@ -35,11 +34,48 @@ Requires Bash, Python 3.10+ and Git. Inspect the script first or replace
 In Coolify, choose the authorized server and reviewed Docker Image or Compose
 resource, configure app domain/DNS, health check, runtime values and immutable
 registry image. Disable automatic deploy and source builds.
-In GitHub's protected `coolify` environment, set `COOLIFY_URL` and
-`COOLIFY_APP_UUID` variables and the scoped `COOLIFY_API_TOKEN` secret
-yourself. Keep `COOLIFY_DEPLOY_ENABLED` absent/false until release approval.
 
-Use separately reviewed GitHub Actions to publish the real image, promote the
-deploy example, verify health and retain rollback. The starter does not publish
-an image. Setup itself changes no remotes, credentials, GitHub/Coolify
-settings, DNS, servers, builds, commits or deployments.
+## Protected deployment contract (inactive by default)
+
+The deployment example is not an Actions workflow until separately reviewed
+and intentionally copied into `.github/workflows/`. For existing applications,
+use `--include-deploy-example` on the reviewed plan and apply to add only
+the inactive `deploy/coolify/deploy-only.yml.example` alongside the names-only
+runtime example. Existing Dockerfiles, Compose files and workflows are not
+changed; an existing different example is a conflict, not an overwrite.
+
+In your application's private GitHub repository, create the protected
+`coolify` Environment with owner-approved required reviewers, main-only
+deployment branch rules, and no bypass. Configure these **Environment
+Secrets** directly in GitHub, not through setup, repository variables, workflow
+inputs, shell history, source, or logs:
+
+| Secret name | Purpose |
+| --- | --- |
+| `COOLIFY_URL` | Exact owner-reviewed HTTPS dashboard origin |
+| `COOLIFY_HOSTNAME` | Independently verified canonical DNS hostname (standard TLS port) |
+| `COOLIFY_APP_UUID` | Single intended Docker Image application |
+| `COOLIFY_API_TOKEN` | Scoped token for the selected application read/deployment request |
+| `COOLIFY_EXPECTED_IMAGE` | Reviewed immutable registry reference |
+| `COOLIFY_ROLLBACK_IMAGE` | Previous verified immutable reference in the same repository |
+| `COOLIFY_RECOVERY_RECEIPT` | Approved recovery receipt ID or reviewed-stateless |
+| `COOLIFY_DEPLOY_ENABLED` | Leave absent or false; set true only after explicit release review |
+
+Deployment is disabled by default; the example requires a private,
+non-template repository, owner manual dispatch of the exact current main
+SHA and the protected environment review. It never follows redirects, uses
+the separately reviewed hostname with normal certificate verification,
+disables implicit proxies, and never publishes destination/token values,
+response bodies or identifiers in the workflow summary. A queued deployment
+is not proof of health. Review the current installed Coolify API contract,
+actual owner/resource scopes, immutable image availability, health and
+rollback before enabling. Configure registry pull credentials, domain,
+runtime secrets and the independently reviewed resource through normal
+authorized Coolify setup; no access is created automatically. Setup itself
+changes no remotes, credentials, GitHub/Coolify settings, DNS, servers,
+builds, commits or deployments.
+
+## Offline checks
+
+Run `python3 -B -m unittest discover -s tests -v` and `bash -n setup.sh`.
+Tests use temporary fictional Git repositories and deny any live request.
